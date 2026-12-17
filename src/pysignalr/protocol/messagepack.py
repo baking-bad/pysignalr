@@ -5,7 +5,6 @@ from typing import Any
 from typing import cast
 
 import msgpack  # type: ignore[import-untyped]
-import orjson
 
 from pysignalr.messages import CancelInvocationMessage
 from pysignalr.messages import CloseMessage
@@ -20,6 +19,7 @@ from pysignalr.messages import MessageType
 from pysignalr.messages import PingMessage
 from pysignalr.messages import StreamInvocationMessage
 from pysignalr.messages import StreamItemMessage
+from pysignalr.protocol import _json
 from pysignalr.protocol.abstract import Protocol
 
 if TYPE_CHECKING:
@@ -91,7 +91,7 @@ class MessagepackProtocol(Protocol):
         """
         # NOTE: Per SignalR spec, the handshake is always JSON, even for MessagePack connections.
         if isinstance(message, HandshakeRequestMessage):
-            return orjson.dumps(message.dump()) + b'\x1e'
+            return _json.dumps(message.dump()) + b'\x1e'
 
         if isinstance(message, CompletionClientStreamMessage):
             # Client-stream end: always void completion (ResultKind=2).
@@ -145,7 +145,7 @@ class MessagepackProtocol(Protocol):
         has_various_messages = 0x1E in raw_message
         handshake_data = raw_message[0 : raw_message.index(0x1E)] if has_various_messages else raw_message
         messages = self.decode(raw_message[raw_message.index(0x1E) + 1 :]) if has_various_messages else []
-        data = orjson.loads(handshake_data)
+        data = _json.loads(handshake_data)
         return HandshakeResponseMessage(data.get('error', None)), messages
 
     @staticmethod

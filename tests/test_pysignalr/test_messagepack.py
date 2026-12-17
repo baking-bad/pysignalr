@@ -271,6 +271,10 @@ class TestMessagepackEncodeHandshake:
 
 
 class TestMessagepackDecodeHandshake:
+    def test_rejects_non_json_number(self) -> None:
+        with pytest.raises(json.JSONDecodeError):
+            MessagepackProtocol().decode_handshake(b'{"error":NaN}\x1e')
+
     def test_no_error(self) -> None:
         proto = MessagepackProtocol()
         raw = json.dumps({}).encode() + b'\x1e'

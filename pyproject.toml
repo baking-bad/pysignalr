@@ -34,7 +34,6 @@ dependencies = [
     "websockets>=15.0.1,<18",
     "aiohttp",
     "msgpack",
-    "orjson",
 ]
 
 [dependency-groups]
