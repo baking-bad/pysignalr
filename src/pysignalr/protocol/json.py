@@ -4,8 +4,6 @@ from json import JSONEncoder
 from typing import TYPE_CHECKING
 from typing import Any
 
-import orjson
-
 from pysignalr.messages import CancelInvocationMessage  # 5
 from pysignalr.messages import CloseMessage  # 7
 from pysignalr.messages import CompletionMessage  # 3
@@ -20,6 +18,7 @@ from pysignalr.messages import MessageType
 from pysignalr.messages import PingMessage  # 6
 from pysignalr.messages import StreamInvocationMessage  # 4
 from pysignalr.messages import StreamItemMessage  # 2
+from pysignalr.protocol import _json
 from pysignalr.protocol.abstract import Protocol
 
 if TYPE_CHECKING:
@@ -73,7 +72,7 @@ class BaseJSONProtocol(Protocol):
         Returns:
             tuple[JSONMessage]: A tuple containing a single JSONMessage object.
         """
-        json_message = orjson.loads(raw_message)
+        json_message = _json.loads(raw_message)
         return (JSONMessage(data=json_message),)
 
     def encode(self, message: Message | HandshakeRequestMessage) -> str | bytes:
@@ -86,7 +85,7 @@ class BaseJSONProtocol(Protocol):
         Returns:
             str | bytes: The raw representation of the message.
         """
-        return orjson.dumps(message.dump())
+        return _json.dumps(message.dump())
 
     def decode_handshake(self, raw_message: str | bytes) -> tuple[HandshakeResponseMessage, Iterable[Message]]:
         """
@@ -135,7 +134,7 @@ class JSONProtocol(Protocol):
             if item in ('', self.record_separator):
                 continue
 
-            dict_message = orjson.loads(item)
+            dict_message = _json.loads(item)
             if dict_message:
                 messages.append(self.parse_message(dict_message))
 
@@ -168,7 +167,7 @@ class JSONProtocol(Protocol):
 
         messages = raw_message.split(self.record_separator)
         messages = list(filter(bool, messages))
-        data = orjson.loads(messages[0])
+        data = _json.loads(messages[0])
         idx = raw_message.index(self.record_separator)
         return (
             HandshakeResponseMessage(data.get('error', None)),

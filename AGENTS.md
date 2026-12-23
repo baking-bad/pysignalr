@@ -31,7 +31,7 @@ pytest --asyncio-mode=auto -s -v tests/test_pysignalr/test_pysignalr.py::test_na
 
 **Protocol** (`src/pysignalr/protocol/`):
 
-- `JSONProtocol` (default) — orjson, record separator `\x1e`.
+- `JSONProtocol` (default) - standard library `json`, record separator `\x1e`.
 - `MessagePackProtocol` — msgpack, varint-prefixed length frames.
 
 **Messages** (`src/pysignalr/messages.py`): Dataclass hierarchy rooted at `Message`. Subclasses register via `__init_subclass__(type_=...)`. `dump()` → camelCase dict.
