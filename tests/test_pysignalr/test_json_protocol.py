@@ -32,7 +32,7 @@ class TestBaseJSONProtocol:
             'label': 'café',
             'day': dt.date(2026, 1, 2),
             'time': dt.time(3, 4, 5, 6),
-            'at': dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone.utc),
+            'at': dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.UTC),
             'id': UUID('abcd1234-1234-5678-9012-345678901234'),
         }
         assert (
@@ -49,7 +49,7 @@ class TestBaseJSONProtocol:
 
     def test_rejects_time_with_timezone(self) -> None:
         with pytest.raises(TypeError):
-            BaseJSONProtocol().encode(JSONMessage({'time': dt.time(12, tzinfo=dt.timezone.utc)}))
+            BaseJSONProtocol().encode(JSONMessage({'time': dt.time(12, tzinfo=dt.UTC)}))
 
     def test_nested_non_finite_floats_become_null(self) -> None:
         data = {'values': [float('nan'), {'limits': (float('inf'), -float('inf'))}, 1.5, 'NaN']}

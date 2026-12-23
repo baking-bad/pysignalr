@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog], and this project adheres to [Semantic Versioning].
 
+## [Unreleased]
+
+### Removed
+
+- Dropped support for Python 3.10, which has reached end of life.
+
 ## [1.3.4] - 2026-12-23
 
 This is the last release to support Python 3.10.
