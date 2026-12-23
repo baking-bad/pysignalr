@@ -329,7 +329,7 @@ class TestPysignalr:
         except ServerError as e:
             _logger.error('Server error: %s', e)
             raise
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _logger.error('Test timed out')
             task.cancel()
             await task
@@ -391,7 +391,7 @@ class TestPysignalr:
         try:
             with suppress(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=30)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _logger.error('Test timed out')
             task.cancel()
             await task
@@ -427,7 +427,7 @@ class TestPysignalr:
         try:
             with suppress(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=30)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _logger.error('Test timed out')
             task.cancel()
             await task
@@ -476,7 +476,7 @@ class TestPysignalr:
 
         try:
             await asyncio.wait_for(done.wait(), timeout=30)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _logger.error('Test timed out')
         finally:
             task_a.cancel()

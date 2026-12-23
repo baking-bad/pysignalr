@@ -72,11 +72,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.10', '3.15']
+        python: ['3.11', '3.15']
         websockets: ['==15.0.1', '>=16,<17', '>=17,<18']
-        exclude:
-          - python: '3.10'
-            websockets: '>=17,<18'
     env:
       PYSIGNALR_TEST_IMAGE: aspnet_server:ci
       WEBSOCKETS: ${{ matrix.websockets }}
@@ -105,15 +102,13 @@ jobs:
           path: coverage.xml
 
   test-unit:
-    # Python 3.10 and 3.15 on Linux x64 are covered above.
+    # Python 3.11 and 3.15 on Linux x64 are covered above.
     name: Unit tests / ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            python: '3.11'
           - os: ubuntu-latest
             python: '3.12'
           - os: ubuntu-latest
