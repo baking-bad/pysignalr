@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog], and this project adheres to [Semantic Versioning].
 
+## [1.3.4] - 2026-12-23
+
+This is the last release to support Python 3.10.
+
+### Security
+
+- Replaced `orjson` with the standard library `json` module. The latest `orjson` release, 3.13.0, has unpatched vulnerabilities (CVE-2026-111182, CVE-2026-111186, CVE-2026-111189, CVE-2026-120506).
+
 ## [1.3.3] - 2026-10-17
 
 ### Added
@@ -140,7 +148,8 @@ Initial release.
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
 <!-- Versions -->
-[Unreleased]: https://github.com/baking-bad/pysignalr/compare/1.3.3...HEAD
+[Unreleased]: https://github.com/baking-bad/pysignalr/compare/1.3.4...HEAD
+[1.3.4]: https://github.com/baking-bad/pysignalr/compare/1.3.3...1.3.4
 [1.3.3]: https://github.com/baking-bad/pysignalr/compare/1.3.2...1.3.3
 [1.3.2]: https://github.com/baking-bad/pysignalr/compare/1.3.1...1.3.2
 [1.3.1]: https://github.com/baking-bad/pysignalr/compare/1.3.0...1.3.1
