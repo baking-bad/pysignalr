@@ -477,3 +477,25 @@ async def test_negotiation_redirect_path(location: str, path: str) -> None:
         url, _ = await _negotiate(client)
     assert session.post.call_args.args == (f'http://localhost{location}',)
     assert url == f'ws://localhost{path}?id=test-id'
+
+
+async def test_caller_cookie_changes_after_tls_redirect() -> None:
+    caller = {'Cookie': 'session=initial'}
+    client = SignalRClient('http://example.org/hub', headers=caller)
+    source = 'http://example.org/hub/negotiate'
+    target = 'https://example.org/hub/negotiate'
+    upgrade = 'wss://example.org/hub'
+    headers = client._transport._prepare_headers()
+    headers.redirect(source, target, None)
+    headers.store(URL(target), ['session=renewed; Secure; Path=/hub', 'node=sticky; Secure; Path=/hub'])
+
+    for value, expected in [
+        ('session=initial', 'session=renewed; node=sticky'),
+        ('session=changed', 'session=changed; node=sticky'),
+        ('', 'node=sticky'),
+    ]:
+        caller['Cookie'] = value
+        headers = client._transport._prepare_headers()
+        headers.redirect(source, target, None)
+        assert headers.for_url(target)['Cookie'] == expected
+        assert headers.for_url(upgrade)['Cookie'] == expected

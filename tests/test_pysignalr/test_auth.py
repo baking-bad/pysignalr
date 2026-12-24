@@ -333,3 +333,53 @@ async def test_repeated_negotiation_failure_after_success(status: int, caplog: p
         r.getMessage() for r in caplog.records if r.name == 'pysignalr.transport' and r.levelno == logging.WARNING
     ]
     assert warnings and all('private-query' not in warning for warning in warnings)
+
+
+async def test_caller_cookie_names_are_not_attributes() -> None:
+    received = []
+
+    async def handle(request: web.Request) -> web.StreamResponse:
+        received.append(request.headers.get('Cookie'))
+        if request.method == 'POST':
+            return web.json_response({'connectionId': 'id'})
+        return await _close_after_handshake(request)
+
+    app = web.Application()
+    app.router.add_route('*', '/{path:.*}', handle)
+    cookie = 'version=2; session=abc==; path="/a;b"'
+    async with TestServer(app) as server:
+        client = SignalRClient(str(server.make_url('/hub')), headers={'Cookie': cookie})
+        client.on_open(AsyncMock(side_effect=Opened))
+        with pytest.raises(Opened):
+            await asyncio.wait_for(client.run(), timeout=5)
+    assert received == [cookie, cookie]
+
+
+async def test_cookie_extensions_on_negotiation_and_upgrade() -> None:
+    received = []
+
+    async def negotiate(request: web.Request) -> web.Response:
+        received.append(request.headers.get('Cookie'))
+        response = web.json_response({'connectionId': 'id'})
+        if len(received) == 1:
+            response.headers.add('Set-Cookie', 'session=one; Priority=High; Path=/hub; HttpOnly')
+        return response
+
+    async def upgrade(request: web.Request) -> web.WebSocketResponse:
+        received.append(request.headers.get('Cookie'))
+        ws = web.WebSocketResponse()
+        if len(received) == 2:
+            ws.headers.add('Set-Cookie', 'session=two; Path=/hub; Priority=High')
+        else:
+            ws.headers.add('Set-Cookie', 'session=; Path=/hub; Priority=High; Max-Age=0')
+        return await _close_after_handshake(request, ws)
+
+    app = web.Application()
+    app.router.add_post('/hub/negotiate', negotiate)
+    app.router.add_get('/hub', upgrade)
+    async with TestServer(app) as server:
+        client = SignalRClient(str(server.make_url('/hub')), headers={'Cookie': 'session=old'}, retry_sleep=0)
+        client.on_open(AsyncMock(side_effect=[None, None, Opened]))
+        with pytest.raises(Opened):
+            await asyncio.wait_for(client.run(), timeout=5)
+    assert received == ['session=old', 'session=one', 'session=two', 'session=two', None, None]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from base64 import b64encode
 from http.cookies import CookieError
 from http.cookies import SimpleCookie
@@ -42,6 +43,21 @@ def _is_tls_upgrade(source: str, destination: str) -> bool:
     )
 
 
+# Split on semicolons outside quoted values, retaining the original wire encoding.
+_COOKIE_PART = re.compile(r'(?:[^";]|"(?:[^"\\]|\\.)*")+')
+_COOKIE_SCOPE = {'path', 'domain', 'secure', 'expires', 'max-age'}
+
+
+def _caller_cookies(header: str) -> dict[str, str]:
+    # Cookie contains only name/value pairs. Even names like "version" are cookies.
+    cookies = {}
+    for part in _COOKIE_PART.findall(header):
+        name, separator, value = part.partition('=')
+        if separator and name.strip():
+            cookies[name.strip()] = value.strip()
+    return cookies
+
+
 class OriginCookies:
     """One origin per jar, since HTTP cookies normally ignore ports."""
 
@@ -51,19 +67,23 @@ class OriginCookies:
         self.overrides = CookieJar(unsafe=True)
         self.previous: dict[str, str] = {}
 
-    def refresh(self, caller: SimpleCookie) -> None:
-        current = {name: value.coded_value for name, value in caller.items()}
-        changed = {name for name, _ in self.previous.items() ^ current.items()}
+    def refresh(self, caller: dict[str, str]) -> None:
+        changed = {name for name, _ in self.previous.items() ^ caller.items()}
         if changed:
             self.values.clear(lambda cookie: cookie.key in changed)
             self.overrides.clear(lambda cookie: cookie.key in changed)
-        self.previous = current
+        self.previous = caller.copy()
 
-    def update(self, url: URL, fields: Iterable[str], caller: SimpleCookie) -> None:
+    def update(self, url: URL, fields: Iterable[str], caller: dict[str, str]) -> None:
         # Handle fields separately so that distinct paths can have the same cookie name.
         for field in fields:
+            parts = _COOKIE_PART.findall(field)
+            if not parts:
+                continue
+            # SimpleCookie treats extension attributes such as Priority as extra cookies.
+            attributes = [part for part in parts[1:] if part.partition('=')[0].strip().lower() in _COOKIE_SCOPE]
             try:
-                cookie = SimpleCookie(field)
+                cookie = SimpleCookie(';'.join([parts[0], *attributes]))
             except CookieError:
                 continue
             if len(cookie) != 1:
@@ -84,7 +104,7 @@ class RequestHeaders:
     def __init__(self, hub: str, headers: CIMultiDict[str], jars: defaultdict[str, OriginCookies]) -> None:
         self.headers = headers
         self.jars = jars
-        self.caller = SimpleCookie(headers.pop('Cookie', ''))
+        self.caller = _caller_cookies(headers.pop('Cookie', ''))
         self.jars[origin(hub)].refresh(self.caller)
         self.left: set[str] = set()
         self.returned: OriginCookies | None = None
@@ -92,7 +112,9 @@ class RequestHeaders:
     def redirect(self, source: str, target: str, authorization: str | None, token: str | None = None) -> None:
         previous, destination = origin(source), origin(target)
         if previous != destination:
-            if not _is_tls_upgrade(previous, destination):
+            if _is_tls_upgrade(previous, destination):
+                self.jars[destination].refresh(self.caller)
+            else:
                 self.headers.clear()
                 self.caller.clear()
             self.left.add(previous)
@@ -119,7 +141,7 @@ class RequestHeaders:
         if jar:
             for name in jar.overrides.filter_cookies(destination):
                 cookies.pop(name, None)
-            cookies.update(jar.values.filter_cookies(destination))
+            cookies.update((name, c.coded_value) for name, c in jar.values.filter_cookies(destination).items())
         if cookies:
-            headers['Cookie'] = '; '.join(c.OutputString() for c in cookies.values())
+            headers['Cookie'] = '; '.join(f'{name}={value}' for name, value in cookies.items())
         return headers
