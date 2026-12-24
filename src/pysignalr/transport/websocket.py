@@ -287,10 +287,11 @@ class WebsocketTransport(Transport):
         keepalive = asyncio.create_task(self._keepalive(conn))
         process = asyncio.create_task(self._process(conn))
         try:
-            await asyncio.gather(process, keepalive)
-        except ConnectionClosed:
-            if conn.state == State.OPEN:
-                raise
+            done, _ = await asyncio.wait((process, keepalive), return_when=asyncio.FIRST_COMPLETED)
+            if keepalive in done:
+                keepalive.result()
+            # A failed ping can precede delivery of the last buffered frames.
+            await process
         finally:
             process.cancel()
             keepalive.cancel()
@@ -377,7 +378,10 @@ class WebsocketTransport(Transport):
             conn (ClientConnection): The WebSocket connection.
         """
         while True:
-            raw_message = await conn.recv()
+            try:
+                raw_message = await conn.recv()
+            except ConnectionClosed:
+                return
             await self._on_raw_message(raw_message)
 
     async def _keepalive(self, conn: ClientConnection) -> None:
@@ -389,7 +393,11 @@ class WebsocketTransport(Transport):
         """
         while True:
             await asyncio.sleep(self._signalr_ping_interval)
-            await conn.send(self._protocol.encode(PingMessage()))
+            ping = self._protocol.encode(PingMessage())
+            try:
+                await conn.send(ping)
+            except ConnectionClosed:
+                return
 
     async def _handshake(self, conn: ClientConnection) -> Iterable[Message]:
         """

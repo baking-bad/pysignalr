@@ -10,6 +10,7 @@ import pytest
 import websockets.asyncio.client
 from websockets.exceptions import ConnectionClosedError
 from websockets.exceptions import InvalidHandshake
+from websockets.protocol import State
 
 from pysignalr import BACKOFF_MAX
 from pysignalr.exceptions import NegotiationFailure
@@ -89,4 +90,57 @@ async def test_callback_failure_does_not_retry(event: str) -> None:
         await asyncio.wait_for(transport.run(), 2)
     connect.assert_awaited_once()
     handler.assert_awaited_once()
+    conn.close.assert_awaited_once()
+
+
+async def test_keepalive_close_drains_buffered_messages() -> None:
+    """A failed ping mustn't interrupt the current handler or discard the next frame."""
+    started = asyncio.Event()
+    ping_failed = asyncio.Event()
+    delivered = []
+    conn = AsyncMock()
+    conn.recv.side_effect = ['first', 'second', ConnectionClosedError(None, None)]
+
+    async def send_ping(data: str) -> None:
+        await started.wait()
+        ping_failed.set()
+        raise ConnectionClosedError(None, None)
+
+    async def handle(frame: str) -> None:
+        started.set()
+        await ping_failed.wait()
+        # Keep the callback active while the supervisor observes the failed ping.
+        await asyncio.sleep(0.01)
+        delivered.append(frame)
+
+    protocol = MagicMock()
+    protocol.decode.side_effect = lambda frame: [frame]
+    conn.send.side_effect = send_ping
+    transport = WebsocketTransport(
+        'ws://localhost/hub', protocol, AsyncMock(side_effect=handle), signalr_ping_interval=0, retry_sleep=0
+    )
+    with (
+        patch.object(transport, '_open', side_effect=[(conn, []), asyncio.CancelledError]),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await asyncio.wait_for(transport.run(), 2)
+    assert delivered == ['first', 'second']
+    conn.send.assert_awaited_once()
+    conn.close.assert_awaited_once()
+
+
+async def test_other_socket_closed_in_handler_propagates_after_disconnect() -> None:
+    error = ConnectionClosedError(None, None)
+    handler = AsyncMock(side_effect=error)
+    transport = WebsocketTransport('ws://localhost/hub', MagicMock(), handler, retry_sleep=0)
+    conn = AsyncMock()
+    conn.state = State.CLOSED
+    conn.recv.return_value = 'frame'
+    transport._protocol.decode.return_value = [MagicMock()]  # type: ignore[attr-defined]
+    with (
+        patch.object(transport, '_open', side_effect=[(conn, []), AssertionError('unexpected reconnect')]),
+        pytest.raises(ConnectionClosedError) as caught,
+    ):
+        await asyncio.wait_for(transport.run(), 2)
+    assert caught.value is error
     conn.close.assert_awaited_once()

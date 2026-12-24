@@ -187,6 +187,8 @@ with suppress(KeyboardInterrupt, asyncio.CancelledError):
 
 Each reconnect starts at the original hub URL. A successful hub handshake resets the retry count and delay. Network failures, timeouts, unreadable negotiation responses, HTTP 429 and 5xx responses use the same retry limit. Delays grow up to 60 seconds. HTTP 401 and 403 raise `AuthorizationError` immediately. Exceptions from `access_token_factory` propagate to the caller.
 
+If a keepalive ping detects a disconnect, the client finishes the active handler and processes buffered messages before reconnecting. A handler that waits indefinitely can delay reconnection. Cancelling the task running `run()` still interrupts processing.
+
 The client requests negotiation version 1 by default and accepts version 0 responses. It keeps HTTP credentials out of hub messages and WebSocket debug traces. Redirects drop caller headers when the origin changes, except for HTTP to HTTPS on the same host and default ports. Server cookies are scoped to their origin and path.
 
 #### Methods
