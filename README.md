@@ -175,15 +175,19 @@ with suppress(KeyboardInterrupt, asyncio.CancelledError):
 | --------- | ---- | ------- | ----------- |
 | `url` | `str` | *required* | The SignalR server URL |
 | `protocol` | `Protocol \| None` | `JSONProtocol()` | Protocol for message encoding/decoding |
-| `headers` | `dict[str, str] \| None` | `None` | Additional headers for the WebSocket handshake |
+| `headers` | `dict[str, str] \| None` | `None` | HTTP headers for negotiation and WebSocket upgrade. Read before each connection attempt |
 | `ping_interval` | `int` | `10` | Keepalive ping interval in seconds |
 | `connection_timeout` | `int` | `10` | Connection timeout in seconds |
 | `max_size` | `int \| None` | `1048576` | Maximum WebSocket message size (1 MB) |
 | `retry_sleep` | `float` | `1` | Initial retry delay in seconds |
 | `retry_multiplier` | `float` | `1.1` | Exponential backoff multiplier |
-| `retry_count` | `int` | `10` | Maximum number of retries |
-| `access_token_factory` | `Callable[[], str] \| None` | `None` | Function that returns an access token |
+| `retry_count` | `int` | `10` | Consecutive failed attempts before raising `NegotiationFailure` |
+| `access_token_factory` | `Callable[[], str] \| None` | `None` | Called before each connection attempt. A non-empty token takes precedence over other authorization credentials |
 | `ssl` | `ssl.SSLContext \| None` | `None` | Custom SSL context |
+
+Each reconnect starts at the original hub URL. A successful hub handshake resets the retry count and delay. Network failures, timeouts, unreadable negotiation responses, HTTP 429 and 5xx responses use the same retry limit. Delays grow up to 60 seconds. HTTP 401 and 403 raise `AuthorizationError` immediately. Exceptions from `access_token_factory` propagate to the caller.
+
+The client requests negotiation version 1 by default and accepts version 0 responses. It keeps HTTP credentials out of hub messages and WebSocket debug traces. Redirects drop caller headers when the origin changes, except for HTTP to HTTPS on the same host and default ports. Server cookies are scoped to their origin and path.
 
 #### Methods
 

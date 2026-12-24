@@ -9,6 +9,19 @@ The format is based on [Keep a Changelog], and this project adheres to [Semantic
 ### Removed
 
 - Dropped support for Python 3.10, which has reached end of life.
+- Removed `BACKOFF_MIN`, `BACKOFF_FACTOR` and `BACKOFF_INITIAL` from `pysignalr`. Importing the package no longer patches `websockets` globally.
+
+### Fixed
+
+- Authenticate negotiation and the first WebSocket upgrade. Refresh the token on reconnect and raise `AuthorizationError` on HTTP 401 or 403.
+- Follow negotiation redirects and use `connectionToken` for version 1 and `connectionId` for version 0.
+- Apply `connection_timeout` to each negotiation request and limit retries across negotiation, upgrade and handshake failures. A successful handshake resets the retry count and delay.
+- Apply cookie updates from negotiation and WebSocket upgrades on reconnect.
+
+### Security
+
+- Keep HTTP credentials out of hub messages, WebSocket debug traces and retry warnings.
+- Filter credentials on redirects during negotiation and WebSocket upgrades.
 
 ## [1.3.4] - 2026-12-23
 

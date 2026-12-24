@@ -56,5 +56,6 @@ app.UseAuthorization();
 
 app.MapControllers();
 app.MapHub<WeatherHub>("/weatherHub");
+app.MapHub<WeatherHub>("/protectedHub").RequireAuthorization();
 
 app.Run();
