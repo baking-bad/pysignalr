@@ -62,7 +62,8 @@ async def _close_after_handshake(
 
 
 @pytest.mark.parametrize('redirect', [None, 'url', 'token'])
-async def test_authenticated_reconnect(redirect: str | None) -> None:
+@pytest.mark.parametrize('async_factory', [False, True])
+async def test_authenticated_reconnect(redirect: str | None, async_factory: bool) -> None:
     requests: list[tuple[str, str | None]] = []
     attempt = 0
 
@@ -96,10 +97,14 @@ async def test_authenticated_reconnect(redirect: str | None) -> None:
     app.router.add_route('*', '/{path:.*}', handle)
     async with TestServer(app) as server:
         tokens = iter(['user-1', 'user-2'])
+
+        async def get_token() -> str:
+            return next(tokens)
+
         client = SignalRClient(
             str(server.make_url('/hub?tag=test' if redirect else '/hub?tag=test&negotiateVersion=0')),
             retry_sleep=0,
-            access_token_factory=lambda: next(tokens),
+            access_token_factory=get_token if async_factory else lambda: next(tokens),
         )
         client.on_open(AsyncMock(side_effect=[None, Opened]))
         with pytest.raises(Opened):
@@ -285,9 +290,9 @@ async def test_cross_origin_negotiation_requires_hub_url(has_service_url: bool) 
             transport = client._transport
             if not has_service_url:
                 with pytest.raises(ServerError, match='hub URL'):
-                    await transport._negotiate(transport._prepare_headers())
+                    await transport._negotiate(await transport._prepare_headers())
                 return
-            url = await transport._negotiate(transport._prepare_headers())
+            url = await transport._negotiate(await transport._prepare_headers())
         assert received == [(service.make_url('/auth/service/negotiate?negotiateVersion=1'), 'Bearer service-only')]
         assert url == str(service.make_url('/auth/service?id=private').with_scheme('ws'))
 
