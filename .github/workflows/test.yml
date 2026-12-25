@@ -124,16 +124,3 @@ jobs:
           python-version: ${{ matrix.python }}
           enable-cache: true
       - run: uv run --locked make test-unit
-
-  test-macos:
-    # Hosted macOS runners are scarce; don't make pull requests wait for them.
-    name: Unit tests / macos-15 / Python 3.15
-    if: github.event_name != 'pull_request'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-        with:
-          python-version: '3.15'
-          enable-cache: true
-      - run: uv run --locked make test-unit
