@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog], and this project adheres to [Semantic
 
 ## [Unreleased]
 
+### Added
+
+- Support synchronous and asynchronous `access_token_factory` callbacks (#33).
+
 ### Removed
 
 - Dropped support for Python 3.10, which has reached end of life.

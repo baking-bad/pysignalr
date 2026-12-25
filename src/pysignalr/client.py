@@ -109,7 +109,7 @@ class SignalRClient:
         retry_sleep (float): Initial delay in seconds between reconnection attempts.
         retry_multiplier (float): Exponential backoff multiplier applied to `retry_sleep`.
         retry_count (int): Consecutive failed attempts before raising NegotiationFailure.
-        access_token_factory (Callable[[], str] | None): Called before each connection to obtain a bearer token for the `Authorization` header.
+        access_token_factory (Callable[[], str | Awaitable[str]] | None): Returns a bearer token directly or asynchronously.
         ssl (ssl.SSLContext | None): Custom SSL context for both HTTP negotiation and the WebSocket connection.
     """
 
@@ -125,7 +125,7 @@ class SignalRClient:
         retry_sleep: float = DEFAULT_RETRY_SLEEP,
         retry_multiplier: float = DEFAULT_RETRY_MULTIPLIER,
         retry_count: int = DEFAULT_RETRY_COUNT,
-        access_token_factory: Callable[[], str] | None = None,
+        access_token_factory: Callable[[], str | Awaitable[str]] | None = None,
         ssl: ssl.SSLContext | None = None,
     ) -> None:
         self._url = url

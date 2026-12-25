@@ -63,7 +63,7 @@ def _session_mock(response: MagicMock) -> MagicMock:
 
 async def _negotiate(client: SignalRClient) -> tuple[str, CIMultiDict[str]]:
     transport = client._transport
-    headers = transport._prepare_headers()
+    headers = await transport._prepare_headers()
     url = await transport._negotiate(headers)
     return url, headers.for_url(url)
 
@@ -108,7 +108,7 @@ class TestNegotiate:
         assert session.post.call_args.kwargs['headers']['Cookie'] == result['Cookie']
         # Changing the caller cookie must leave the sticky cookie in place.
         headers['Cookie'] = 'session=refreshed'
-        refreshed = client._transport._prepare_headers().for_url('ws://localhost/hub')
+        refreshed = (await client._transport._prepare_headers()).for_url('ws://localhost/hub')
         assert {k: c.value for k, c in SimpleCookie(refreshed['Cookie']).items()} == {
             'node': 'a;b',
             'session': 'refreshed',
@@ -277,7 +277,7 @@ class TestOpen:
             patch.object(transport, '_negotiate', side_effect=ServerConnectionError()),
             pytest.raises(NegotiationFailure),
         ):
-            await transport._open(transport._prepare_headers())
+            await transport._open(await transport._prepare_headers())
 
     async def test_upgrade_with_ssl(self) -> None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -288,7 +288,7 @@ class TestOpen:
             ) as connect,
             pytest.raises(NegotiationFailure),
         ):
-            await transport._open(transport._prepare_headers())
+            await transport._open(await transport._prepare_headers())
         assert connect.call_args.kwargs['ssl'] is ctx
 
 
@@ -485,7 +485,7 @@ async def test_caller_cookie_changes_after_tls_redirect() -> None:
     source = 'http://example.org/hub/negotiate'
     target = 'https://example.org/hub/negotiate'
     upgrade = 'wss://example.org/hub'
-    headers = client._transport._prepare_headers()
+    headers = await client._transport._prepare_headers()
     headers.redirect(source, target, None)
     headers.store(URL(target), ['session=renewed; Secure; Path=/hub', 'node=sticky; Secure; Path=/hub'])
 
@@ -495,7 +495,7 @@ async def test_caller_cookie_changes_after_tls_redirect() -> None:
         ('', 'node=sticky'),
     ]:
         caller['Cookie'] = value
-        headers = client._transport._prepare_headers()
+        headers = await client._transport._prepare_headers()
         headers.redirect(source, target, None)
         assert headers.for_url(target)['Cookie'] == expected
         assert headers.for_url(upgrade)['Cookie'] == expected

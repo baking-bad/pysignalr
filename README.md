@@ -182,7 +182,7 @@ with suppress(KeyboardInterrupt, asyncio.CancelledError):
 | `retry_sleep` | `float` | `1` | Initial retry delay in seconds |
 | `retry_multiplier` | `float` | `1.1` | Exponential backoff multiplier |
 | `retry_count` | `int` | `10` | Consecutive failed attempts before raising `NegotiationFailure` |
-| `access_token_factory` | `Callable[[], str] \| None` | `None` | Called before each connection attempt. A non-empty token takes precedence over other authorization credentials |
+| `access_token_factory` | `Callable[[], str \| Awaitable[str]] \| None` | `None` | Called before each connection attempt. Can return a token directly or asynchronously. A non-empty token takes precedence over other authorization credentials |
 | `ssl` | `ssl.SSLContext \| None` | `None` | Custom SSL context |
 
 Each reconnect starts at the original hub URL. A successful hub handshake resets the retry count and delay. Network failures, timeouts, unreadable negotiation responses, HTTP 429 and 5xx responses use the same retry limit. Delays grow up to 60 seconds. HTTP 401 and 403 raise `AuthorizationError` immediately. Exceptions from `access_token_factory` propagate to the caller.

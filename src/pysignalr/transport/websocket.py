@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import ssl
 from collections import defaultdict
@@ -119,7 +120,7 @@ class WebsocketTransport(Transport):
         ping_interval (int): The interval for sending ping messages to keep the connection alive.
         connection_timeout (int): The timeout for establishing a connection.
         max_size (int | None): The maximum size for incoming messages.
-        access_token_factory (Callable[[], str] | None): A factory function to provide access tokens.
+        access_token_factory (Callable[[], str | Awaitable[str]] | None): Returns a bearer token directly or asynchronously.
     """
 
     def __init__(
@@ -136,7 +137,7 @@ class WebsocketTransport(Transport):
         retry_multiplier: float = DEFAULT_RETRY_MULTIPLIER,
         retry_count: int = DEFAULT_RETRY_COUNT,
         max_size: int | None = DEFAULT_MAX_SIZE,
-        access_token_factory: Callable[[], str] | None = None,
+        access_token_factory: Callable[[], str | Awaitable[str]] | None = None,
         ssl: ssl.SSLContext | None = None,
     ):
         """
@@ -152,7 +153,7 @@ class WebsocketTransport(Transport):
             signalr_ping_interval (int): The interval for sending SignalR ping messages.
             connection_timeout (int): The timeout for establishing a connection.
             max_size (int | None): The maximum size for incoming messages.
-            access_token_factory (Callable[[], str] | None): A factory function to provide access tokens.
+            access_token_factory (Callable[[], str | Awaitable[str]] | None): Returns a bearer token directly or asynchronously.
         """
         super().__init__()
         # Not copied, so that callers can update headers between connection attempts.
@@ -215,7 +216,7 @@ class WebsocketTransport(Transport):
         try:
             await self._set_state(ConnectionState.connecting)
             while True:
-                headers = self._prepare_headers()
+                headers = await self._prepare_headers()
                 try:
                     conn, messages = await self._open(headers)
                 except exceptions.NegotiationFailure as exc:
@@ -297,9 +298,12 @@ class WebsocketTransport(Transport):
             keepalive.cancel()
             await asyncio.gather(process, keepalive, return_exceptions=True)
 
-    def _prepare_headers(self) -> RequestHeaders:
+    async def _prepare_headers(self) -> RequestHeaders:
         headers = CIMultiDict(self._initial_headers)
-        if self._access_token_factory and (token := self._access_token_factory()):
+        token = self._access_token_factory() if self._access_token_factory is not None else None
+        if inspect.isawaitable(token):
+            token = await token
+        if token:
             headers['Authorization'] = f'Bearer {token}'
         elif self._url_authorization:
             headers.setdefault('Authorization', self._url_authorization)

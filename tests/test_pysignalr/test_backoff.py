@@ -59,8 +59,9 @@ async def test_disconnect_before_hub_handshake_uses_retry_budget() -> None:
 
 @pytest.mark.parametrize('error', [KeyError('token'), OSError(), NegotiationFailure()])
 @pytest.mark.parametrize('skip', [False, True])
-async def test_token_factory_errors_propagate(error: Exception, skip: bool) -> None:
-    factory = MagicMock(side_effect=error)
+@pytest.mark.parametrize('async_factory', [False, True])
+async def test_token_factory_errors_propagate(error: Exception, skip: bool, async_factory: bool) -> None:
+    factory = AsyncMock(side_effect=error) if async_factory else MagicMock(side_effect=error)
     transport = WebsocketTransport(
         'ws://localhost/hub',
         MagicMock(),
@@ -144,3 +145,22 @@ async def test_other_socket_closed_in_handler_propagates_after_disconnect() -> N
         await asyncio.wait_for(transport.run(), 2)
     assert caught.value is error
     conn.close.assert_awaited_once()
+
+
+async def test_cancel_pending_token_factory() -> None:
+    started = asyncio.Event()
+    token = asyncio.get_running_loop().create_future()
+
+    def factory() -> asyncio.Future[str]:
+        started.set()
+        return token
+
+    transport = WebsocketTransport('ws://localhost/hub', MagicMock(), AsyncMock(), access_token_factory=factory)
+    with patch.object(transport, '_open') as open_connection:
+        task = asyncio.create_task(transport.run())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert token.cancelled()
+        open_connection.assert_not_called()
