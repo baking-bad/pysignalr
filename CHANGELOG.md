@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog], and this project adheres to [Semantic
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-25
+
+This release requires Python 3.11 or later.
+
 ### Added
 
 - Support synchronous and asynchronous `access_token_factory` callbacks (#33).
@@ -171,7 +175,8 @@ Initial release.
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
 <!-- Versions -->
-[Unreleased]: https://github.com/baking-bad/pysignalr/compare/1.3.4...HEAD
+[Unreleased]: https://github.com/baking-bad/pysignalr/compare/1.4.0...HEAD
+[1.4.0]: https://github.com/baking-bad/pysignalr/compare/1.3.4...1.4.0
 [1.3.4]: https://github.com/baking-bad/pysignalr/compare/1.3.3...1.3.4
 [1.3.3]: https://github.com/baking-bad/pysignalr/compare/1.3.2...1.3.3
 [1.3.2]: https://github.com/baking-bad/pysignalr/compare/1.3.1...1.3.2
