@@ -3,27 +3,38 @@ from __future__ import annotations
 import asyncio
 import ssl
 from http.cookies import SimpleCookie
+from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from aiohttp import ClientConnectorCertificateError
 from aiohttp import ServerConnectionError
-from websockets.exceptions import ConnectionClosed
-from websockets.frames import Close
-from websockets.frames import CloseCode
+from multidict import CIMultiDict
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 from yarl import URL
 
 from pysignalr.client import SignalRClient
+from pysignalr.exceptions import AuthorizationError
 from pysignalr.exceptions import ConnectionError as SignalRConnectionError
 from pysignalr.exceptions import NegotiationFailure
 from pysignalr.exceptions import ServerError
 from pysignalr.messages import HandshakeResponseMessage
+from pysignalr.messages import InvocationMessage
 from pysignalr.messages import PingMessage
+from pysignalr.messages import StreamInvocationMessage
+from pysignalr.protocol.json import JSONProtocol
+from pysignalr.protocol.messagepack import MessagepackProtocol
 from pysignalr.transport.abstract import ConnectionState
 from pysignalr.transport.websocket import BaseWebsocketTransport
 from pysignalr.transport.websocket import WebsocketTransport
+
+if TYPE_CHECKING:
+    from pysignalr.protocol.abstract import Protocol
 
 
 def _response_mock(
@@ -33,10 +44,9 @@ def _response_mock(
     url: str = 'http://localhost/hub/negotiate',
 ) -> MagicMock:
     response = MagicMock()
-    response.history = ()
     response.status = status
     response.json = AsyncMock(return_value=json_data if json_data is not None else {'connectionId': 'test-id'})
-    response.cookies = SimpleCookie(cookies or {})
+    response.headers = CIMultiDict(('Set-Cookie', c.OutputString()) for c in SimpleCookie(cookies or {}).values())
     response.url = URL(url)
     response.__aenter__ = AsyncMock(return_value=response)
     response.__aexit__ = AsyncMock(return_value=False)
@@ -51,200 +61,58 @@ def _session_mock(response: MagicMock) -> MagicMock:
     return session
 
 
-class TestNegotiateSSL:
-    async def test_no_ssl_no_connector(self) -> None:
-        """Without ssl=, ClientSession is created without a TCPConnector."""
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock()
-        session = _session_mock(response)
+async def _negotiate(client: SignalRClient) -> tuple[str, CIMultiDict[str]]:
+    transport = client._transport
+    headers = transport._prepare_headers()
+    url = await transport._negotiate(headers)
+    return url, headers.for_url(url)
 
+
+class TestNegotiate:
+    @pytest.mark.parametrize('custom_ssl', [True, False])
+    async def test_ssl_connector(self, custom_ssl: bool) -> None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if custom_ssl else None
+        client = SignalRClient('http://localhost/hub', ssl=context)
         with (
-            patch('pysignalr.transport.websocket.TCPConnector') as mock_connector,
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
+            patch('pysignalr.transport.websocket.TCPConnector') as connector,
+            patch(
+                'pysignalr.transport.websocket.ClientSession', return_value=_session_mock(_response_mock())
+            ) as session,
         ):
-            await client._transport._negotiate()
-            mock_connector.assert_not_called()
+            url, _ = await _negotiate(client)
+        assert url == 'ws://localhost/hub?id=test-id'
+        if custom_ssl:
+            connector.assert_called_once_with(ssl=context)
+        else:
+            connector.assert_not_called()
+        assert session.call_args.kwargs['connector'] is (connector.return_value if custom_ssl else None)
 
-    async def test_ssl_context_passed_to_connector(self) -> None:
-        """Custom SSLContext is forwarded to TCPConnector during negotiation."""
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+    @pytest.mark.parametrize('data', [{'error': 'denied'}, {'negotiateVersion': 1, 'connectionId': 'public'}])
+    async def test_missing_connection_identifier(self, data: dict[str, Any]) -> None:
+        session = _session_mock(_response_mock(json_data=data))
+        with patch('pysignalr.transport.websocket.ClientSession', return_value=session), pytest.raises(ServerError):
+            await _negotiate(SignalRClient('http://localhost/hub'))
 
-        client = SignalRClient('http://localhost/hub', ssl=ctx)
-        response = _response_mock()
-        session = _session_mock(response)
-        connector_instance = MagicMock()
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector', return_value=connector_instance) as mock_connector,
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session) as mock_session,
-        ):
-            await client._transport._negotiate()
-            mock_connector.assert_called_once_with(ssl=ctx)
-            mock_session.assert_called_once()
-            _, kwargs = mock_session.call_args
-            assert kwargs['connector'] is connector_instance
-
-    async def test_negotiate_sets_connection_url(self) -> None:
-        """Negotiation appends connectionId to the transport URL."""
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock(json_data={'connectionId': 'abc-123'})
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-        ):
-            await client._transport._negotiate()
-
-        assert 'abc-123' in client._transport._url
-
-    async def test_negotiate_unauthorized_raises(self) -> None:
-        """HTTP 401 from server raises AuthorizationError."""
-        from pysignalr.exceptions import AuthorizationError
-
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock(status=401)
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-            pytest.raises(AuthorizationError),
-        ):
-            await client._transport._negotiate()
-
-    async def test_negotiate_azure_redirect(self) -> None:
-        """Azure SignalR redirect (url + accessToken) updates URL and Authorization header."""
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock(
-            json_data={
-                'url': 'https://azure.signalr.net/hub',
-                'accessToken': 'azure-token',
-            }
-        )
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-        ):
-            await client._transport._negotiate()
-
-        assert client._transport._headers.get('Authorization') == 'Bearer azure-token'
-        assert client._transport._url.startswith('wss://')
-
-    async def test_negotiate_azure_redirect_does_not_leak_cookies(self) -> None:
-        """A cookie set by the negotiate host must not be forwarded to a different
-        Azure SignalR redirect host."""
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock(
-            json_data={'url': 'https://azure.signalr.net/hub', 'accessToken': 'azure-token'},
-            cookies={'session': 'private'},
-        )
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-        ):
-            await client._transport._negotiate()
-
-        assert client._transport._url.startswith('wss://azure.signalr.net')
-        assert 'Cookie' not in client._transport._headers
-
-    async def test_negotiate_other_http_error(self) -> None:
-        """HTTP 500 raises ConnectionError."""
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock(status=500)
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-            pytest.raises(SignalRConnectionError),
-        ):
-            await client._transport._negotiate()
-
-    async def test_negotiate_no_connection_id_no_azure(self) -> None:
-        """JSON response with neither connectionId nor Azure fields raises ServerError."""
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock(json_data={'someOtherField': True})
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-            pytest.raises(ServerError),
-        ):
-            await client._transport._negotiate()
-
-    async def test_negotiate_forwards_cookies_to_headers(self) -> None:
-        """Set-Cookie on the negotiate response (e.g. load balancer session affinity)
-        is forwarded as a Cookie header so the WS upgrade lands on the same backend."""
-        client = SignalRClient('http://localhost/hub')
-        response = _response_mock(
-            json_data={'connectionId': 'abc-123'},
-            cookies={'AWSALB': 'sticky-value'},
-        )
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-        ):
-            await client._transport._negotiate()
-
-        assert client._transport._headers['Cookie'] == 'AWSALB=sticky-value'
-
-    @pytest.mark.parametrize('redirect', [False, True])
-    async def test_cookie_quoting_and_redirects(self, redirect: bool) -> None:
-        client = SignalRClient('http://localhost/hub')
-        cookie_response = _response_mock(cookies={'session': 'a;b'})
-        response = _response_mock() if redirect else cookie_response
-        if redirect:
-            response.history = (cookie_response,)
-        with patch('pysignalr.transport.websocket.ClientSession', return_value=_session_mock(response)):
-            await client._transport._negotiate()
-        cookies = SimpleCookie()
-        cookies.load(client._transport._headers['Cookie'])
-        assert cookies['session'].value == 'a;b'
-
-    @pytest.mark.parametrize('stale_cookie', [False, True])
-    async def test_negotiate_no_cookies_no_cookie_header(self, stale_cookie: bool) -> None:
-        """Without applicable cookies, negotiation leaves no Cookie header, even a stale one."""
-        client = SignalRClient('http://localhost/hub')
-        if stale_cookie:
-            # Simulate a header from a previous negotiation whose cookies have expired.
-            client._transport._headers['Cookie'] = 'AWSALB=expired-value'
-        response = _response_mock(json_data={'connectionId': 'abc-123'})
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-        ):
-            await client._transport._negotiate()
-
-        assert 'Cookie' not in client._transport._headers
-
-    async def test_negotiate_merges_with_existing_cookie_header(self) -> None:
-        """A caller-supplied Cookie header is preserved alongside forwarded cookies."""
-        client = SignalRClient('http://localhost/hub', headers={'Cookie': 'session=abc'})
-        response = _response_mock(
-            json_data={'connectionId': 'abc-123'},
-            cookies={'AWSALB': 'sticky-value'},
-        )
-        session = _session_mock(response)
-
-        with (
-            patch('pysignalr.transport.websocket.TCPConnector'),
-            patch('pysignalr.transport.websocket.ClientSession', return_value=session),
-        ):
-            await client._transport._negotiate()
-
-        assert client._transport._headers['Cookie'] == 'session=abc; AWSALB=sticky-value'
+    @pytest.mark.parametrize('headers', [{}, {'Cookie': 'session=abc'}])
+    async def test_negotiated_cookies(self, headers: dict[str, str]) -> None:
+        headers = headers.copy()
+        client = SignalRClient('http://localhost/hub', headers=headers)
+        session = _session_mock(_response_mock(cookies={'node': 'a;b'}))
+        with patch('pysignalr.transport.websocket.ClientSession', return_value=session):
+            for _ in range(2):
+                _, result = await _negotiate(client)
+                cookies = SimpleCookie(result['Cookie'])
+                assert cookies['node'].value == 'a;b'
+                if headers:
+                    assert cookies['session'].value == 'abc'
+        assert session.post.call_args.kwargs['headers']['Cookie'] == result['Cookie']
+        # Changing the caller cookie must leave the sticky cookie in place.
+        headers['Cookie'] = 'session=refreshed'
+        refreshed = client._transport._prepare_headers().for_url('ws://localhost/hub')
+        assert {k: c.value for k, c in SimpleCookie(refreshed['Cookie']).items()} == {
+            'node': 'a;b',
+            'session': 'refreshed',
+        }
 
 
 def _make_transport(**kwargs: Any) -> WebsocketTransport:
@@ -373,77 +241,55 @@ class TestHandshake:
         conn = AsyncMock()
         conn.recv = AsyncMock(return_value=b'response')
 
-        await transport._handshake(conn)
-        transport._callback.assert_called_once_with(trailing_msg)  # type: ignore[attr-defined]
+        assert list(await transport._handshake(conn)) == [trailing_msg]
 
 
-class TestLoop:
+class TestOpen:
+    async def test_concurrent_run_and_cancellation(self) -> None:
+        transport = _make_transport()
+        opened = asyncio.Event()
+        closed = AsyncMock()
+        transport.on_open(AsyncMock(side_effect=opened.set))
+        transport.on_close(closed)
+        conn = AsyncMock()
+        conn.recv.side_effect = asyncio.Event().wait
+        with patch.object(transport, '_open', return_value=(conn, [])):
+            task = asyncio.create_task(transport.run())
+            try:
+                await asyncio.wait_for(opened.wait(), timeout=2)
+                with pytest.raises(RuntimeError, match='not disconnected'):
+                    await transport.run()
+                assert transport._connected.is_set()
+                closed.assert_not_awaited()
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        conn.close.assert_awaited_once()
+        closed.assert_awaited_once()
+        assert transport._state == ConnectionState.disconnected
+
     async def test_server_connection_error_raises_negotiation_failure(self) -> None:
-        """ServerConnectionError during negotiate in _loop raises NegotiationFailure."""
+        """ServerConnectionError during negotiate in _open raises NegotiationFailure."""
         transport = _make_transport()
 
         with (
             patch.object(transport, '_negotiate', side_effect=ServerConnectionError()),
             pytest.raises(NegotiationFailure),
         ):
-            await transport._loop()
+            await transport._open(transport._prepare_headers())
 
-    async def test_connection_closed_triggers_reconnect(self) -> None:
-        transport = _make_transport(skip_negotiation=True)
-        transport._ssl = None
-
-        states_seen: list[ConnectionState] = []
-        original_set_state = transport._set_state
-
-        async def tracking_set_state(state: ConnectionState) -> None:
-            states_seen.append(state)
-            await original_set_state(state)
-
-        mock_conn = AsyncMock()
-
-        class FakeConnectIter:
-            def __init__(self) -> None:
-                self._count = 0
-
-            def __aiter__(self) -> FakeConnectIter:
-                return self
-
-            async def __anext__(self) -> Any:
-                self._count += 1
-                if self._count > 1:
-                    raise StopAsyncIteration
-                return mock_conn
-
-        async def fake_gather(*coros: Any, **kwargs: Any) -> None:
-            for coro in coros:
-                coro.close()
-            raise ConnectionClosed(Close(CloseCode.NORMAL_CLOSURE, ''), None)
-
-        with (
-            patch('pysignalr.transport.websocket.connect', return_value=FakeConnectIter()),
-            patch.object(transport, '_handshake', new_callable=AsyncMock),
-            patch.object(transport, '_set_state', side_effect=tracking_set_state),
-            patch('pysignalr.transport.websocket.asyncio.gather', side_effect=fake_gather),
-        ):
-            await transport._loop()
-
-        assert ConnectionState.reconnecting in states_seen
-
-    async def test_loop_with_ssl(self) -> None:
+    async def test_upgrade_with_ssl(self) -> None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         transport = _make_transport(skip_negotiation=True, ssl=ctx)
-
-        class FakeConnectIter:
-            def __aiter__(self) -> FakeConnectIter:
-                return self
-
-            async def __anext__(self) -> Any:
-                raise StopAsyncIteration
-
-        with patch('pysignalr.transport.websocket.connect', return_value=FakeConnectIter()) as mock_connect:
-            await transport._loop()
-            _, kwargs = mock_connect.call_args
-            assert kwargs['ssl'] is ctx
+        with (
+            patch(
+                'pysignalr.transport.websocket._Connect', new_callable=AsyncMock, side_effect=TimeoutError
+            ) as connect,
+            pytest.raises(NegotiationFailure),
+        ):
+            await transport._open(transport._prepare_headers())
+        assert connect.call_args.kwargs['ssl'] is ctx
 
 
 class TestKeepalive:
@@ -485,3 +331,171 @@ class TestBaseWebsocketTransport:
             callback=AsyncMock(),
         )
         await transport._handshake(AsyncMock())
+
+
+@pytest.mark.parametrize('protocol', [JSONProtocol(), MessagepackProtocol()])
+async def test_transport_headers_stay_out_of_hub_frames(protocol: Protocol) -> None:
+    headers = {'Cookie': 'session=private', 'authorization': 'Basic original', 'X-Custom': 'custom'}
+    original = headers.copy()
+    client = SignalRClient(
+        'http://localhost/hub', headers=headers, protocol=protocol, access_token_factory=lambda: 'token'
+    )
+    response = _response_mock(cookies={'AWSALB': 'sticky'})
+    with patch('pysignalr.transport.websocket.ClientSession', return_value=_session_mock(response)):
+        _, result = await _negotiate(client)
+
+    assert headers == original
+    assert result['Cookie'] == 'session=private; AWSALB=sticky'
+    assert result.getall('Authorization') == ['Bearer token']
+    conn = AsyncMock()
+    with patch.object(client._transport, '_get_connection', return_value=conn):
+        await client.send('Send', [])
+        await client.stream('Stream', [])
+
+    assert conn.send.await_count == 2
+    for call in conn.send.await_args_list:
+        (message,) = protocol.decode(call.args[0])
+        assert isinstance(message, (InvocationMessage, StreamInvocationMessage))
+        assert not message.headers
+    assert headers == original
+
+
+async def test_redirect_limit() -> None:
+    client = SignalRClient('http://localhost/hub')
+    session = _session_mock(_response_mock(json_data={'url': 'http://localhost/hub'}))
+    with (
+        patch('pysignalr.transport.websocket.ClientSession', return_value=session),
+        patch('pysignalr.transport.websocket.MAX_NEGOTIATE_REDIRECTS', 2),
+        pytest.raises(ServerError, match='redirect limit'),
+    ):
+        await _negotiate(client)
+    assert session.post.call_count == 3
+
+
+@pytest.mark.parametrize('token', [None, 'service'])
+async def test_service_redirect_only_forwards_issued_token(token: str | None) -> None:
+    client = SignalRClient(
+        'https://localhost/hub',
+        headers={'Cookie': 'private=value', 'X-Api-Key': 'secret'},
+        access_token_factory=lambda: 'user',
+    )
+    redirect = _response_mock(json_data={'url': 'https://service.example/hub', 'accessToken': token})
+    session = _session_mock(redirect)
+    session.post.side_effect = [redirect, _response_mock()]
+    with patch('pysignalr.transport.websocket.ClientSession', return_value=session):
+        url, result = await _negotiate(client)
+    assert url == 'wss://service.example/hub?id=test-id'
+    assert session.post.call_args_list[0].kwargs['headers']['Authorization'] == 'Bearer user'
+    expected = {'Authorization': 'Bearer service'} if token else {}
+    assert session.post.call_args_list[1].kwargs['headers'] == result == expected
+
+
+REDIRECTS = [
+    ('https://example.org:443', 'https://example.org', True),
+    ('http://example.org', 'https://example.org', True),
+    ('http://example.org', 'https://example.org:8443', False),
+    ('http://example.org:8080', 'https://example.org', False),
+    ('http://example.org', 'https://other.example', False),
+    ('https://example.org', 'http://example.org', False),
+]
+
+
+@pytest.mark.parametrize('source,target,kept', REDIRECTS)
+@pytest.mark.parametrize('credentials', ['header', 'url'])
+async def test_negotiation_redirect_credentials(source: str, target: str, kept: bool, credentials: str) -> None:
+    # Base64 of `user:p@ss`.
+    expected = 'Basic dXNlcjpwQHNz'
+    if credentials == 'url':
+        client = SignalRClient(source.replace('://', '://user:p%40ss@') + '/hub')
+    else:
+        client = SignalRClient(f'{source}/hub', headers={'Authorization': expected})
+    redirect = _response_mock(status=307)
+    redirect.headers['Location'] = f'{target}/hub/negotiate'
+    session = _session_mock(_response_mock())
+    session.post.side_effect = [redirect, _response_mock()]
+    with patch('pysignalr.transport.websocket.ClientSession', return_value=session):
+        _, result = await _negotiate(client)
+    first, second = session.post.call_args_list
+    assert str(URL(first.args[0])) == f'{URL(source)}/hub/negotiate?negotiateVersion=1'
+    assert first.kwargs['headers']['Authorization'] == expected
+    assert second.kwargs['headers'].get('Authorization') == (expected if kept else None)
+    assert result.get('Authorization') == (expected if kept else None)
+
+
+@pytest.mark.parametrize(
+    'status,expected,attempts',
+    [
+        (400, InvalidStatus, 1),
+        (401, AuthorizationError, 1),
+        (403, AuthorizationError, 1),
+        (429, NegotiationFailure, 2),
+        (503, NegotiationFailure, 2),
+    ],
+)
+async def test_upgrade_status(status: int, expected: type[Exception], attempts: int) -> None:
+    transport = _make_transport(skip_negotiation=True, retry_count=2, retry_sleep=0)
+    error = InvalidStatus(Response(status, 'rejected', Headers()))
+    with (
+        patch('pysignalr.transport.websocket._Connect', new_callable=AsyncMock, side_effect=error) as connect,
+        pytest.raises(expected),
+    ):
+        await transport.run()
+    assert connect.await_count == attempts
+
+
+@pytest.mark.parametrize(
+    'error', [ClientConnectorCertificateError(MagicMock(), ssl.SSLCertVerificationError()), SignalRConnectionError(400)]
+)
+async def test_fatal_negotiation_failure(error: Exception) -> None:
+    transport = _make_transport(retry_sleep=0)
+    with patch.object(transport, '_negotiate', side_effect=error) as negotiate, pytest.raises(type(error)):
+        await transport.run()
+    negotiate.assert_awaited_once()
+    assert transport._state == ConnectionState.disconnected
+
+
+@pytest.mark.parametrize('error', [ssl.SSLCertVerificationError(), asyncio.CancelledError()])
+async def test_fatal_upgrade_failure(error: BaseException) -> None:
+    transport = _make_transport(skip_negotiation=True, retry_sleep=0)
+    with (
+        patch('pysignalr.transport.websocket._Connect', new_callable=AsyncMock, side_effect=error) as connect,
+        pytest.raises(type(error)),
+    ):
+        await transport.run()
+    connect.assert_awaited_once()
+    assert transport._state == ConnectionState.disconnected
+
+
+@pytest.mark.parametrize('location,path', [('/moved/negotiate/', '/moved'), ('/login', '/hub')])
+async def test_negotiation_redirect_path(location: str, path: str) -> None:
+    client = SignalRClient('http://localhost/hub')
+    redirect = _response_mock(status=308)
+    redirect.headers['Location'] = location
+    session = _session_mock(_response_mock())
+    session.post.side_effect = [redirect, _response_mock()]
+    with patch('pysignalr.transport.websocket.ClientSession', return_value=session):
+        url, _ = await _negotiate(client)
+    assert session.post.call_args.args == (f'http://localhost{location}',)
+    assert url == f'ws://localhost{path}?id=test-id'
+
+
+async def test_caller_cookie_changes_after_tls_redirect() -> None:
+    caller = {'Cookie': 'session=initial'}
+    client = SignalRClient('http://example.org/hub', headers=caller)
+    source = 'http://example.org/hub/negotiate'
+    target = 'https://example.org/hub/negotiate'
+    upgrade = 'wss://example.org/hub'
+    headers = client._transport._prepare_headers()
+    headers.redirect(source, target, None)
+    headers.store(URL(target), ['session=renewed; Secure; Path=/hub', 'node=sticky; Secure; Path=/hub'])
+
+    for value, expected in [
+        ('session=initial', 'session=renewed; node=sticky'),
+        ('session=changed', 'session=changed; node=sticky'),
+        ('', 'node=sticky'),
+    ]:
+        caller['Cookie'] = value
+        headers = client._transport._prepare_headers()
+        headers.redirect(source, target, None)
+        assert headers.for_url(target)['Cookie'] == expected
+        assert headers.for_url(upgrade)['Cookie'] == expected

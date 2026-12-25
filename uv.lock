@@ -1496,7 +1496,9 @@ source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "msgpack" },
+    { name = "multidict" },
     { name = "websockets" },
+    { name = "yarl" },
 ]
 
 [package.dev-dependencies]
@@ -1515,7 +1517,9 @@ dev = [
 requires-dist = [
     { name = "aiohttp" },
     { name = "msgpack" },
+    { name = "multidict" },
     { name = "websockets", specifier = ">=15.0.1,<18" },
+    { name = "yarl" },
 ]
 
 [package.metadata.requires-dev]

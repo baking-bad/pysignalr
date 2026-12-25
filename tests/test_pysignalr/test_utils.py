@@ -31,10 +31,13 @@ class UtilsTest(TestCase):
         Tests the get_negotiate_url function to ensure it correctly constructs negotiation URLs.
         """
         url = 'http://localhost:8080'
-        self.assertEqual('http://localhost:8080/negotiate', get_negotiate_url(url))
+        self.assertEqual('http://localhost:8080/negotiate?negotiateVersion=1', get_negotiate_url(url))
 
         url = 'https://localhost:8080?foo=bar'
-        self.assertEqual('https://localhost:8080/negotiate?foo=bar', get_negotiate_url(url))
+        self.assertEqual('https://localhost:8080/negotiate?foo=bar&negotiateVersion=1', get_negotiate_url(url))
+
+        url = 'wss://localhost/hub?tag=a%2Bb&negotiateVersion=0&empty='
+        self.assertEqual('https://localhost/hub/negotiate?tag=a%2Bb&negotiateVersion=0&empty=', get_negotiate_url(url))
 
     def test_get_connection_url(self) -> None:
         """

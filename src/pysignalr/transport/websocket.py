@@ -2,24 +2,39 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
+from collections import defaultdict
 from http import HTTPStatus
 from typing import TYPE_CHECKING
+from urllib.parse import urljoin
+from urllib.parse import urlsplit
 
+from aiohttp import ClientConnectionError
+from aiohttp import ClientPayloadError
+from aiohttp import ClientResponseError
 from aiohttp import ClientSession
 from aiohttp import ClientTimeout
-from aiohttp import CookieJar
-from aiohttp import ServerConnectionError
+from aiohttp import ContentTypeError
+from aiohttp import DummyCookieJar
 from aiohttp import TCPConnector
+from multidict import CIMultiDict
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import InvalidHandshake
+from websockets.exceptions import InvalidStatus
 from websockets.protocol import State
 from yarl import URL
 
+from pysignalr import BACKOFF_MAX
 from pysignalr import exceptions
 from pysignalr.messages import CompletionMessage
 from pysignalr.messages import Message
 from pysignalr.messages import PingMessage
+from pysignalr.transport._auth import OriginCookies
+from pysignalr.transport._auth import RequestHeaders
+from pysignalr.transport._auth import origin
+from pysignalr.transport._auth import split_credentials
 from pysignalr.transport.abstract import ConnectionState
 from pysignalr.transport.abstract import Transport
 from pysignalr.utils import get_connection_url
@@ -27,11 +42,18 @@ from pysignalr.utils import get_negotiate_url
 from pysignalr.utils import replace_scheme
 
 if TYPE_CHECKING:
-    import ssl
     from collections.abc import Awaitable
     from collections.abc import Callable
+    from collections.abc import Iterable
+    from collections.abc import MutableMapping
+    from typing import Any
+    from typing import TypedDict
 
     from pysignalr.protocol.abstract import Protocol
+
+    class _ConnectOptions(TypedDict, total=False):
+        ssl: ssl.SSLContext
+
 
 # NOTE: Defaults from websockets library (`connect` function)
 DEFAULT_MAX_SIZE = 2**20  # 1 MB
@@ -45,8 +67,42 @@ DEFAULT_SIGNALR_PING_INTERVAL = 15
 DEFAULT_RETRY_SLEEP = 1
 DEFAULT_RETRY_MULTIPLIER = 1.1
 DEFAULT_RETRY_COUNT = 10
-
+MAX_NEGOTIATE_REDIRECTS = 100
 _logger = logging.getLogger('pysignalr.transport')
+
+
+class _WebsocketLogger(logging.LoggerAdapter[logging.Logger]):
+    """Keep websockets' wire traces, including request URLs and headers, out of application logs."""
+
+    def isEnabledFor(self, level: int) -> bool:
+        return level > logging.DEBUG and super().isEnabledFor(level)
+
+    def process(self, msg: Any, kwargs: MutableMapping[str, Any]) -> tuple[Any, MutableMapping[str, Any]]:
+        # The default implementation would drop the `websocket` attribute that websockets adds to records.
+        return msg, kwargs
+
+
+class _Connect(connect):
+    """Apply the negotiation credential rules to redirects handled by websockets."""
+
+    def __init__(self, uri: str, headers: RequestHeaders, **kwargs: Any) -> None:
+        self.headers = headers
+        # Use the same IDNA and path encoding as aiohttp.
+        uri = str(URL(uri))
+        super().__init__(uri, additional_headers=headers.for_url(uri), **kwargs)
+
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        if isinstance(exc, InvalidStatus) and 'Location' in exc.response.headers:
+            location = replace_scheme(exc.response.headers['Location'], ws=True)
+            del exc.response.headers['Location']
+            exc.response.headers['Location'] = location
+        result = super().process_redirect(exc)
+        if isinstance(result, str) and isinstance(exc, InvalidStatus):
+            self.headers.store(URL(replace_scheme(self.uri, ws=False)), exc.response.headers.get_all('Set-Cookie'))
+            result, authorization = split_credentials(str(URL(result)))
+            self.headers.redirect(self.uri, result, authorization)
+            self.additional_headers = self.headers.for_url(result) or None
+        return result
 
 
 class WebsocketTransport(Transport):
@@ -58,7 +114,7 @@ class WebsocketTransport(Transport):
         url (str): The URL of the WebSocket server.
         protocol (Protocol): The protocol used for message encoding/decoding.
         callback (Callable[[Message], Awaitable[None]]): The callback function to handle incoming messages.
-        headers (dict[str, str] | None): Optional HTTP headers to include in the WebSocket handshake.
+        headers (dict[str, str] | None): HTTP headers for negotiation and WebSocket upgrade.
         skip_negotiation (bool): Whether to skip the negotiation step.
         ping_interval (int): The interval for sending ping messages to keep the connection alive.
         connection_timeout (int): The timeout for establishing a connection.
@@ -90,7 +146,7 @@ class WebsocketTransport(Transport):
             url (str): The URL of the WebSocket server.
             protocol (Protocol): The protocol used for message encoding/decoding.
             callback (Callable[[Message], Awaitable[None]]): The callback function to handle incoming messages.
-            headers (dict[str, str] | None): Optional HTTP headers to include in the WebSocket handshake.
+            headers (dict[str, str] | None): HTTP headers for negotiation and WebSocket upgrade.
             skip_negotiation (bool): Whether to skip the negotiation step.
             ping_interval (int): The interval for sending ping messages to keep the connection alive.
             signalr_ping_interval (int): The interval for sending SignalR ping messages.
@@ -99,12 +155,12 @@ class WebsocketTransport(Transport):
             access_token_factory (Callable[[], str] | None): A factory function to provide access tokens.
         """
         super().__init__()
-        self._url = url
+        # Not copied, so that callers can update headers between connection attempts.
+        self._initial_headers = headers if headers is not None else {}
+        self._hub_url, self._url_authorization = split_credentials(url)
         self._protocol = protocol
         self._callback = callback
-        self._headers = headers or {}
-        self._static_cookie = self._headers.get('Cookie')
-        self._cookie_jar: CookieJar | None = None
+        self._jars: defaultdict[str, OriginCookies] = defaultdict(OriginCookies)
         self._skip_negotiation = skip_negotiation
         self._ping_interval = ping_interval
         self._signalr_ping_interval = signalr_ping_interval
@@ -150,82 +206,118 @@ class WebsocketTransport(Transport):
         self._error_callback = callback
 
     async def run(self) -> None:
-        """
-        Runs the WebSocket transport, managing the connection lifecycle.
-        """
-        while True:
-            try:
-                await self._loop()
-            except exceptions.NegotiationFailure:
-                await self._set_state(ConnectionState.disconnected)
-                self._retry_count -= 1
-                if self._retry_count <= 0:
-                    raise
-                self._retry_sleep *= self._retry_multiplier
-                await asyncio.sleep(self._retry_sleep)
-            else:
-                await self._set_state(ConnectionState.disconnected)
+        """Retry failed connection attempts locally. Application exceptions propagate."""
+        if self._state != ConnectionState.disconnected:
+            raise RuntimeError('Cannot connect while not disconnected')
+
+        remaining = self._retry_count
+        delay = min(self._retry_sleep, BACKOFF_MAX)
+        try:
+            await self._set_state(ConnectionState.connecting)
+            while True:
+                headers = self._prepare_headers()
+                try:
+                    conn, messages = await self._open(headers)
+                except exceptions.NegotiationFailure as exc:
+                    remaining -= 1
+                    if remaining <= 0:
+                        raise
+                    # Exception text can contain credentials or a private URL.
+                    _logger.warning(
+                        'Connection failed, retrying in %.1f seconds: %s', delay, type(exc.__cause__).__name__
+                    )
+                else:
+                    remaining = self._retry_count
+                    delay = min(self._retry_sleep, BACKOFF_MAX)
+                    try:
+                        await self._serve(conn, messages)
+                    finally:
+                        self._ws = None
+                        self._connected.clear()
+                        await conn.close()
+
+                await self._set_state(ConnectionState.reconnecting)
+                await asyncio.sleep(delay)
+                if remaining < self._retry_count:
+                    delay = min(delay * self._retry_multiplier, BACKOFF_MAX)
+        finally:
+            await self._set_state(ConnectionState.disconnected)
 
     async def send(self, message: Message) -> None:
-        """
-        Sends a message over the WebSocket connection.
-
-        Args:
-            message (Message): The message to be sent.
-        """
+        """Send an encoded message over the current connection."""
         conn = await self._get_connection()
         await conn.send(self._protocol.encode(message))
 
-    async def _loop(self) -> None:
-        """
-        Manages the connection lifecycle, including reconnection logic.
-        """
-        await self._set_state(ConnectionState.connecting)
+    async def _open(self, headers: RequestHeaders) -> tuple[ClientConnection, Iterable[Message]]:
+        try:
+            if self._skip_negotiation:
+                url = replace_scheme(self._hub_url, ws=True)
+            else:
+                url = await self._negotiate(headers)
+            connector = self._connect(url, headers)
+            conn = await connector
+        except ssl.SSLCertVerificationError:
+            raise
+        except (exceptions.ConnectionError, InvalidStatus) as exc:
+            status = exc.status if isinstance(exc, exceptions.ConnectionError) else exc.response.status_code
+            if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+                raise exceptions.AuthorizationError from exc
+            if status != HTTPStatus.TOO_MANY_REQUESTS and not 500 <= status < 600:
+                raise
+            raise exceptions.NegotiationFailure from exc
+        except (OSError, ClientConnectionError, ClientPayloadError, ClientResponseError, InvalidHandshake) as exc:
+            raise exceptions.NegotiationFailure from exc
 
-        if not self._skip_negotiation:
-            try:
-                await self._negotiate()
-            except ServerConnectionError as e:
-                raise exceptions.NegotiationFailure from e
+        try:
+            if conn.response is not None:
+                response_url = URL(replace_scheme(connector.uri, ws=False))
+                headers.store(response_url, conn.response.headers.get_all('Set-Cookie'))
+            return conn, await self._handshake(conn)
+        except BaseException as exc:
+            await conn.close()
+            if isinstance(exc, ConnectionClosed):
+                raise exceptions.NegotiationFailure from exc
+            raise
 
-        # Since websockets interprets the presence of the ssl option as something different than providing None,
-        # the call needs to be made with or without ssl option to work properly
-        if self._ssl is None:
-            connection_loop = connect(
-                self._url,
-                additional_headers=self._headers,
-                ping_interval=self._ping_interval,
-                open_timeout=self._connection_timeout,
-                close_timeout=self._connection_timeout,
-                max_size=self._max_size,
-                logger=_logger,
-            )
-        else:
-            connection_loop = connect(
-                self._url,
-                additional_headers=self._headers,
-                ping_interval=self._ping_interval,
-                open_timeout=self._connection_timeout,
-                close_timeout=self._connection_timeout,
-                max_size=self._max_size,
-                logger=_logger,
-                ssl=self._ssl,
-            )
+    async def _serve(self, conn: ClientConnection, messages: Iterable[Message]) -> None:
+        self._ws = conn
+        await self._set_state(ConnectionState.connected)
+        for message in messages:
+            await self._on_message(message)
+        keepalive = asyncio.create_task(self._keepalive(conn))
+        process = asyncio.create_task(self._process(conn))
+        try:
+            done, _ = await asyncio.wait((process, keepalive), return_when=asyncio.FIRST_COMPLETED)
+            if keepalive in done:
+                keepalive.result()
+            # A failed ping can precede delivery of the last buffered frames.
+            await process
+        finally:
+            process.cancel()
+            keepalive.cancel()
+            await asyncio.gather(process, keepalive, return_exceptions=True)
 
-        async for conn in connection_loop:
-            try:
-                await self._handshake(conn)
-                self._ws = conn
-                await self._set_state(ConnectionState.connected)
-                await asyncio.gather(
-                    self._process(conn),
-                    self._keepalive(conn),
-                )
+    def _prepare_headers(self) -> RequestHeaders:
+        headers = CIMultiDict(self._initial_headers)
+        if self._access_token_factory and (token := self._access_token_factory()):
+            headers['Authorization'] = f'Bearer {token}'
+        elif self._url_authorization:
+            headers.setdefault('Authorization', self._url_authorization)
+        return RequestHeaders(self._hub_url, headers, self._jars)
 
-            except ConnectionClosed as e:
-                _logger.warning('Connection closed: %s', e)
-                self._ws = None
-                await self._set_state(ConnectionState.reconnecting)
+    def _connect(self, url: str, headers: RequestHeaders) -> connect:
+        # websockets distinguishes an omitted ssl option from an explicit None.
+        options: _ConnectOptions = {'ssl': self._ssl} if self._ssl is not None else {}
+        return _Connect(
+            url,
+            headers,
+            ping_interval=self._ping_interval,
+            open_timeout=self._connection_timeout,
+            close_timeout=self._connection_timeout,
+            max_size=self._max_size,
+            logger=_WebsocketLogger(_logger, {}),
+            **options,
+        )
 
     async def _set_state(self, state: ConnectionState) -> None:
         """
@@ -239,31 +331,26 @@ class WebsocketTransport(Transport):
 
         _logger.info('State change: %s -> %s', self._state.name, state.name)
 
+        previous = self._state
         if state == ConnectionState.connecting:
-            if self._state != ConnectionState.disconnected:
+            if previous != ConnectionState.disconnected:
                 raise RuntimeError('Cannot connect while not disconnected')
-
-            self._connected.clear()
-
         elif state == ConnectionState.connected:
-            if self._state not in (ConnectionState.connecting, ConnectionState.reconnecting):
+            if previous not in (ConnectionState.connecting, ConnectionState.reconnecting):
                 raise RuntimeError('Cannot connect while not connecting or reconnecting')
-
-            self._connected.set()
-
-            if self._open_callback:
-                await self._open_callback()
-
-        elif state in (ConnectionState.reconnecting, ConnectionState.disconnected):
-            self._connected.clear()
-
-            if self._close_callback:
-                await self._close_callback()
-
-        else:
+        elif state not in (ConnectionState.reconnecting, ConnectionState.disconnected):
             raise NotImplementedError
 
+        # Callbacks may fail or be cancelled. Updating the state first pairs each open with exactly one close.
         self._state = state
+        if state == ConnectionState.connected:
+            self._connected.set()
+            if self._open_callback:
+                await self._open_callback()
+        else:
+            self._connected.clear()
+            if self._close_callback and previous == ConnectionState.connected:
+                await self._close_callback()
 
     async def _get_connection(self) -> ClientConnection:
         """
@@ -291,7 +378,10 @@ class WebsocketTransport(Transport):
             conn (ClientConnection): The WebSocket connection.
         """
         while True:
-            raw_message = await conn.recv()
+            try:
+                raw_message = await conn.recv()
+            except ConnectionClosed:
+                return
             await self._on_raw_message(raw_message)
 
     async def _keepalive(self, conn: ClientConnection) -> None:
@@ -303,9 +393,13 @@ class WebsocketTransport(Transport):
         """
         while True:
             await asyncio.sleep(self._signalr_ping_interval)
-            await conn.send(self._protocol.encode(PingMessage()))
+            ping = self._protocol.encode(PingMessage())
+            try:
+                await conn.send(ping)
+            except ConnectionClosed:
+                return
 
-    async def _handshake(self, conn: ClientConnection) -> None:
+    async def _handshake(self, conn: ClientConnection) -> Iterable[Message]:
         """
         Performs the WebSocket handshake with the server.
 
@@ -313,9 +407,6 @@ class WebsocketTransport(Transport):
             conn (ClientConnection): The WebSocket connection.
         """
         _logger.info('Sending handshake to server')
-        token = self._access_token_factory() if self._access_token_factory else None
-        if token:
-            self._headers['Authorization'] = f'Bearer {token}'
         our_handshake = self._protocol.handshake_message()
         await conn.send(self._protocol.encode(our_handshake))
 
@@ -324,55 +415,66 @@ class WebsocketTransport(Transport):
         handshake, messages = self._protocol.decode_handshake(raw_message)
         if handshake.error:
             raise ValueError(f'Handshake error: {handshake.error}')
-        for message in messages:
-            await self._on_message(message)
+        return messages
 
-    async def _negotiate(self) -> None:
-        """
-        Performs the negotiation step to establish the connection.
-        """
-        negotiate_url = get_negotiate_url(self._url)
-        _logger.info('Performing negotiation, URL: `%s`', negotiate_url)
-
-        if self._cookie_jar is None:
-            self._cookie_jar = CookieJar()
+    async def _negotiate(self, headers: RequestHeaders) -> str:
+        url = replace_scheme(self._hub_url, ws=False)
+        request_url = get_negotiate_url(url)
 
         connector = TCPConnector(ssl=self._ssl) if self._ssl is not None else None
-        session = ClientSession(
-            timeout=ClientTimeout(connect=self._connection_timeout),
+        async with ClientSession(
+            timeout=ClientTimeout(total=self._connection_timeout),
             connector=connector,
-        )
-        async with session, session.post(negotiate_url, headers=self._headers) as response:
-            if response.status == HTTPStatus.OK:
-                data = await response.json()
-                for hop in (*response.history, response):
-                    self._cookie_jar.update_cookies(hop.cookies, hop.url)
-            elif response.status == HTTPStatus.UNAUTHORIZED:
-                raise exceptions.AuthorizationError
-            else:
-                raise exceptions.ConnectionError(response.status)
+            cookie_jar=DummyCookieJar(),
+        ) as session:
+            post = True
+            for redirects in range(MAX_NEGOTIATE_REDIRECTS + 1):
+                request = session.post if post else session.get
+                async with request(
+                    request_url, headers=headers.for_url(request_url), allow_redirects=False
+                ) as response:
+                    headers.store(response.url, response.headers.getall('Set-Cookie', []))
+                    if response.status == HTTPStatus.OK:
+                        try:
+                            data = await response.json()
+                        except (ContentTypeError, ValueError) as exc:
+                            raise exceptions.NegotiationFailure from exc
+                        if not isinstance(data, dict):
+                            raise exceptions.NegotiationFailure from ValueError('Expected a negotiation object')
+                        if not data.get('url'):
+                            break
+                        url = urljoin(str(response.url), replace_scheme(data['url'], ws=False))
+                        url, authorization = split_credentials(url)
+                        token = data.get('accessToken')
+                        destination = get_negotiate_url(url)
+                        post = True
+                    elif response.status in (301, 302, 303, 307, 308) and response.headers.get('Location'):
+                        destination = urljoin(request_url, response.headers['Location'])
+                        destination, authorization = split_credentials(destination)
+                        parts = urlsplit(destination)
+                        path = parts.path.rstrip('/')
+                        if path.endswith('/negotiate'):
+                            url = parts._replace(path=path.removesuffix('/negotiate')).geturl()
+                        token = None
+                        post = post and response.status in (307, 308)
+                    else:
+                        raise exceptions.ConnectionError(response.status)
 
-        connection_id = data.get('connectionId')
-        url = data.get('url')
-        access_token = data.get('accessToken')
+                if redirects == MAX_NEGOTIATE_REDIRECTS:
+                    raise exceptions.ServerError('Negotiation redirect limit exceeded')
+                headers.redirect(request_url, destination, authorization, token)
+                request_url = destination
 
-        if connection_id:
-            _logger.info('Negotiation completed')
-            self._url = get_connection_url(self._url, connection_id)
-        elif url and access_token:
-            _logger.info('Negotiation completed (Azure)')
-            self._url = replace_scheme(url, ws=True)
-            self._headers['Authorization'] = f'Bearer {access_token}'
-        else:
-            raise exceptions.ServerError(str(data))
-
-        cookies = [f'{c.key}={c.coded_value}' for c in self._cookie_jar.filter_cookies(URL(self._url)).values()]
-        if self._static_cookie:
-            cookies.insert(0, self._static_cookie)
-        if cookies:
-            self._headers['Cookie'] = '; '.join(cookies)
-        elif 'Cookie' in self._headers:
-            del self._headers['Cookie']
+        connection_id = data.get('connectionToken')
+        if not connection_id and not data.get('negotiateVersion'):
+            connection_id = data.get('connectionId')
+        if not connection_id:
+            raise exceptions.ServerError(data.get('error') or 'Missing connection identifier')
+        # A redirect to an arbitrary path (e.g. /login) may not identify a new hub.
+        # Never send its private connection token back to a different origin.
+        if origin(request_url) != origin(url):
+            raise exceptions.ServerError('Cross-origin negotiation did not identify a hub URL')
+        return get_connection_url(url, connection_id)
 
     async def _on_raw_message(self, raw_message: str | bytes) -> None:
         """
@@ -409,11 +511,11 @@ class BaseWebsocketTransport(WebsocketTransport):
         """
         return
 
-    async def _handshake(self, conn: ClientConnection) -> None:
+    async def _handshake(self, conn: ClientConnection) -> Iterable[Message]:
         """
         Disabled handshake method.
 
         Args:
             conn (ClientConnection): The WebSocket connection.
         """
-        return
+        return ()

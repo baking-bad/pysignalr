@@ -108,7 +108,7 @@ class SignalRClient:
         max_size (int | None): Maximum WebSocket frame size in bytes (`None` for unlimited).
         retry_sleep (float): Initial delay in seconds between reconnection attempts.
         retry_multiplier (float): Exponential backoff multiplier applied to `retry_sleep`.
-        retry_count (int): Maximum number of consecutive reconnection attempts.
+        retry_count (int): Consecutive failed attempts before raising NegotiationFailure.
         access_token_factory (Callable[[], str] | None): Called before each connection to obtain a bearer token for the `Authorization` header.
         ssl (ssl.SSLContext | None): Custom SSL context for both HTTP negotiation and the WebSocket connection.
     """
@@ -130,8 +130,6 @@ class SignalRClient:
     ) -> None:
         self._url = url
         self._protocol = protocol or JSONProtocol()
-        self._headers = headers or {}
-        self._access_token_factory = access_token_factory
         self._ssl = ssl
 
         self._message_handlers: defaultdict[str, list[MessageCallback | None]] = defaultdict(list)
@@ -144,7 +142,7 @@ class SignalRClient:
             url=self._url,
             protocol=self._protocol,
             callback=self._on_message,
-            headers=self._headers,
+            headers=headers,
             ping_interval=ping_interval,
             signalr_ping_interval=signalr_ping_interval,
             retry_sleep=retry_sleep,
@@ -228,7 +226,7 @@ class SignalRClient:
         if on_invocation is not None:
             invocation_id = str(uuid.uuid4())
             self._invocation_handlers[invocation_id] = on_invocation
-        message = InvocationMessage(invocation_id, method, arguments, self._headers)
+        message = InvocationMessage(invocation_id, method, arguments)
         await self._transport.send(message)
 
     async def stream(
@@ -253,7 +251,7 @@ class SignalRClient:
             on_error (CompletionMessageCallback | None): Called on error; falls back to global `on_error`.
         """
         invocation_id = str(uuid.uuid4())
-        message = StreamInvocationMessage(invocation_id, event, event_params, self._headers)
+        message = StreamInvocationMessage(invocation_id, event, event_params)
         self._invocation_handlers[invocation_id] = on_complete
         self._stream_handlers[invocation_id] = (on_next, on_complete, on_error)
         await self._transport.send(message)

@@ -42,6 +42,9 @@ def get_negotiate_url(url: str) -> str:
     scheme, netloc, path, query, fragment = parse.urlsplit(url)
 
     path = path.rstrip('/') + '/negotiate'
+    # Append without re-encoding the caller's query or changing the WebSocket URL.
+    if not any(key.lower() == 'negotiateversion' for key in parse.parse_qs(query, keep_blank_values=True)):
+        query = f'{query}&negotiateVersion=1' if query else 'negotiateVersion=1'
     with suppress(KeyError):
         scheme = ws_to_http[scheme]
 
@@ -61,7 +64,7 @@ def get_connection_url(url: str, id: str) -> str:
     """
     scheme, netloc, path, query, fragment = parse.urlsplit(url)
 
-    parsed_query = parse.parse_qs(query)
+    parsed_query = parse.parse_qs(query, keep_blank_values=True)
     parsed_query['id'] = [id]
     query = parse.urlencode(parsed_query, doseq=True)
     with suppress(KeyError):

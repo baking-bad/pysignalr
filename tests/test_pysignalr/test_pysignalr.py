@@ -145,65 +145,31 @@ class TestPysignalr:
         if not token:
             pytest.fail('Failed to obtain token from login response')
 
-        url = f'http://{aspnet_server}/weatherHub'
-        _logger.info('Testing connection with token to %s', url)
-
-        def token_factory() -> str:
-            return cast('str', token)
-
         client = SignalRClient(
-            url=url,
-            access_token_factory=token_factory,
-            headers={'mycustomheader': 'mycustomheadervalue'},
+            url=f'http://{aspnet_server}/protectedHub',
+            access_token_factory=lambda: cast('str', token),
         )
+        opened = asyncio.Event()
 
+        async def on_open() -> None:
+            opened.set()
+
+        client.on_open(on_open)
         task = asyncio.create_task(client.run())
-
-        async def _on_open() -> None:
-            _logger.info('Connection with token opened, cancelling task')
+        try:
+            await asyncio.wait_for(opened.wait(), timeout=10)
+        finally:
             task.cancel()
-
-        client.on_open(_on_open)
-
-        with suppress(asyncio.CancelledError):
-            await task
-
-        # Verify the token in the connection headers
-        assert 'Authorization' in client._transport._headers
-        assert client._transport._headers['Authorization'] == f'Bearer {token}'
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def test_invalid_token(self, aspnet_server: str) -> None:
-        """
-        Tests connection to the SignalR server with an invalid token.
-        """
-        url = f'http://{aspnet_server}/weatherHub'
-        _logger.info('Testing connection with invalid token to %s', url)
-
-        def invalid_token_factory() -> str:
-            return 'invalid_token'  # Simulate an invalid token
-
         client = SignalRClient(
-            url=url,
-            access_token_factory=invalid_token_factory,
-            headers={'mycustomheader': 'mycustomheadervalue'},
+            url=f'http://{aspnet_server}/protectedHub',
+            access_token_factory=lambda: 'invalid_token',
         )
-
-        task = asyncio.create_task(client.run())
-
-        async def _on_open() -> None:
-            _logger.info('Connection with invalid token opened, cancelling task')
-            task.cancel()
-
-        client.on_open(_on_open)
-
-        with suppress(asyncio.CancelledError):
-            try:
-                await task
-            except AuthorizationError:
-                _logger.info('AuthorizationError caught as expected')
-
-        # Verify if the AuthorizationError was raised correctly
-        assert task.cancelled() is True
+        with pytest.raises(AuthorizationError):
+            await asyncio.wait_for(client.run(), timeout=10)
 
     @PROTOCOL_PARAMS
     async def test_send_and_receive_message(self, aspnet_server: str, protocol: Protocol) -> None:
